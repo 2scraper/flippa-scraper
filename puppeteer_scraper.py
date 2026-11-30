@@ -64,7 +64,8 @@ import page_flow
 from captcha_solver import (CAPTCHA_DISCOVERY_JS, INJECT_TOKEN_FN,
                             challenge_from_discovery, detect_in_html,
                             reconcile_detections, solve)
-from output_writer import failure_stop_reason, finish_run, merge_pages
+from output_writer import (BrowserClosed, browser_gone, failure_stop_reason,
+                           finish_run, merge_pages)
 from product_parser import (SELECTORS, category_from_url, locale_from_url,
                             page_url, parse_products)
 from proxy_pool import (route_name, CDP_CONNECT_ATTEMPTS, CDP_CONNECT_PAUSE_S, CDP_CONNECT_TIMEOUT_S,
@@ -83,6 +84,9 @@ NEXT_PAGE_SELECTOR = None
 # ---------------------------------------------------------------------------
 
 GOTO_TIMEOUT_MS = 60000
+# Reading the page is quick; past this the connection is checked for a
+# browser that went away.
+READ_TIMEOUT_S = 15
 
 
 @dataclass
@@ -97,6 +101,10 @@ class PageOutcome:
     # parser/schema problem, never the end of the listing. See the twins.
     parse_failed: bool = False
     lost: bool = False
+    # The browser went away while this page was in hand (the remote session
+    # closed, or the local Chromium died): a transport failure, never a block
+    # or an empty page. Set together with load_failed.
+    browser_closed: bool = False
 
     @property
     def ok(self) -> bool:
@@ -247,17 +255,36 @@ async def _enable_auto_solve(page) -> None:
                     "detect+solve instead.", redact_secret_patterns(str(e)))
 
 
+def _browser_closed(page, exc) -> bool:
+    """Is `exc` the browser going away rather than a busy page? pyppeteer
+    also says so by dropping the page's CDP session, whatever the text."""
+    client = getattr(page, "_client", None)
+    return browser_gone(exc) or (client is not None
+                                 and getattr(client, "_connection", True) is None)
+
+
+async def _read(page, call, quiet):
+    """One bounded page read. A closed browser raises BrowserClosed; a page
+    that is only navigating gives `quiet`, and the caller looks again.
+    Measured 2026-11-27: with the browser killed between calls, a read could
+    wait for good, so it is bounded and the connection checked on timeout."""
+    try:
+        return await asyncio.wait_for(call(), READ_TIMEOUT_S)
+    except Exception as e:  # noqa: BLE001
+        if _browser_closed(page, e):
+            raise BrowserClosed("%s: %s" % (type(e).__name__, e)) from None
+        logger.debug("Reading the page failed (%s) — looking again.", e)
+        return quiet
+
+
 async def _count_cards(page) -> int:
     """Card count through the protocol — never an evaluated string.
 
     `querySelectorAll` here is DOM.querySelectorAll over CDP, so it works
     under any Content-Security-Policy.
     """
-    try:
-        return len(await page.querySelectorAll(ITEM_CARD_SELECTOR))
-    except Exception as e:  # noqa: BLE001
-        logger.debug("Counting cards failed: %s", e)
-        return 0
+    found = await _read(page, lambda: page.querySelectorAll(ITEM_CARD_SELECTOR), None)
+    return 0 if found is None else len(found)
 
 
 async def _wait_for_cards(page, page_num: int = 1,
@@ -269,10 +296,7 @@ async def _wait_for_cards(page, page_num: int = 1,
         count = await _count_cards(page)
         if count > MIN_CARD_MATCHES:
             return count
-        try:
-            html = await page.content()
-        except Exception:  # noqa: BLE001 — mid-navigation: look again next pass
-            html = None
+        html = await _read(page, page.content, None)  # None: mid-navigation
         if html and page_flow.page_answered(html, count, page_num):
             return count
         await asyncio.sleep(0.4)
@@ -280,11 +304,10 @@ async def _wait_for_cards(page, page_num: int = 1,
 
 
 async def _content(page) -> Optional[str]:
-    try:
-        return await page.content()
-    except Exception as e:  # noqa: BLE001 — a page mid-navigation raises here
-        logger.warning("Could not read the page content (%s).", e)
-        return None
+    html = await _read(page, page.content, None)  # None: a page mid-navigation
+    if html is None:
+        logger.warning("Could not read the page content (mid-navigation?).")
+    return html
 
 
 async def handle_captcha_if_present(page, args, budget: page_flow.SolveBudget,
@@ -354,6 +377,30 @@ async def handle_captcha_if_present(page, args, budget: page_flow.SolveBudget,
 
 
 async def _fetch_one_page(session, args, pool, page_num: int, url: str) -> PageOutcome:
+    """Fetch, classify and parse one page — see _fetch_page.
+
+    A browser that goes away mid-page (the remote session closed, or the
+    local Chromium died) is a transport failure like a navigation timeout:
+    the page comes back as a failed outcome, and the pages before it keep
+    their rows. Before this, the driver's exception escaped the page loop as
+    a crash (exit 1) with nothing written, or, swallowed by a read, let the
+    dead browser pass for an empty or refused page.
+    """
+    try:
+        return await _fetch_page(session, args, pool, page_num, url)
+    except Exception as e:  # noqa: BLE001 — re-raised unless the browser is gone
+        if not _browser_closed(session.page, e):
+            raise
+        logger.error("The browser closed while page %d was in hand (%s: %s) — "
+                     "recording it as a failed page; pages already read keep "
+                     "their rows.", page_num, type(e).__name__,
+                     redact_secret_patterns((str(e).splitlines() or [""])[0][:200]))
+        outcome = PageOutcome(page_num=page_num, url=url)
+        outcome.load_failed = outcome.browser_closed = True
+        return outcome
+
+
+async def _fetch_page(session, args, pool, page_num: int, url: str) -> PageOutcome:
     outcome = PageOutcome(page_num=page_num, url=url)
     block_retries = args.proxy_block_retries if (pool and len(pool) > 1) else 0
     html, state, load_failed = None, None, False
@@ -372,6 +419,8 @@ async def _fetch_one_page(session, args, pool, page_num: int, url: str) -> PageO
                 break
             except (PPTimeout, PageError, NetworkError,
                     asyncio.TimeoutError) as e:
+                if _browser_closed(session.page, e):
+                    raise BrowserClosed("%s: %s" % (type(e).__name__, e)) from None
                 reason = _proxy_failure(e)
                 if reason:
                     exit_failed, load_failed = reason, True

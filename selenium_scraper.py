@@ -57,7 +57,8 @@ import page_flow
 from captcha_solver import (CAPTCHA_DISCOVERY_JS, INJECT_TOKEN_BODY,
                             challenge_from_discovery, detect_in_html,
                             reconcile_detections, solve)
-from output_writer import failure_stop_reason, finish_run, merge_pages
+from output_writer import (browser_gone, failure_stop_reason, finish_run,
+                           merge_pages)
 from product_parser import (SELECTORS, category_from_url, locale_from_url,
                             page_url, parse_products)
 from proxy_pool import (route_name, ROTATE_MODES, ProxyError, check_exit_or_raise,
@@ -89,6 +90,10 @@ class PageOutcome:
     # parser/schema problem, never the end of the listing. See the twins.
     parse_failed: bool = False
     lost: bool = False
+    # The browser went away while this page was in hand (the remote session
+    # closed, or the local Chromium died): a transport failure, never a block
+    # or an empty page. Set together with load_failed.
+    browser_closed: bool = False
 
     @property
     def ok(self) -> bool:
@@ -185,6 +190,8 @@ def _count_cards(driver) -> int:
     try:
         return len(driver.find_elements(By.CSS_SELECTOR, ITEM_CARD_SELECTOR))
     except WebDriverException as e:
+        if browser_gone(e):
+            raise
         logger.debug("Counting cards failed: %s", e)
         return 0
 
@@ -200,7 +207,9 @@ def _wait_for_cards(driver, page_num: int = 1,
             return count
         try:
             html = driver.page_source
-        except WebDriverException:
+        except WebDriverException as e:
+            if browser_gone(e):
+                raise
             html = None
         if html and page_flow.page_answered(html, count, page_num):
             return count
@@ -289,6 +298,30 @@ def _dump_debug(driver, args, page_num: int, html: Optional[str]) -> None:
 
 
 def _fetch_one_page(session, args, pool, page_num: int, url: str) -> PageOutcome:
+    """Fetch, classify and parse one page — see _fetch_page.
+
+    A browser that goes away mid-page (the remote session closed, or the
+    local Chromium died) is a transport failure like a navigation timeout:
+    the page comes back as a failed outcome, and the pages before it keep
+    their rows. Before this, the driver's exception escaped the page loop as
+    a crash (exit 1) with nothing written, or, swallowed by a read, let the
+    dead browser pass for an empty or refused page.
+    """
+    try:
+        return _fetch_page(session, args, pool, page_num, url)
+    except Exception as e:  # noqa: BLE001 — re-raised unless the browser is gone
+        if not browser_gone(e):
+            raise
+        logger.error("The browser closed while page %d was in hand (%s: %s) — "
+                     "recording it as a failed page; pages already read keep "
+                     "their rows.", page_num, type(e).__name__,
+                     redact_secret_patterns((str(e).splitlines() or [""])[0][:200]))
+        outcome = PageOutcome(page_num=page_num, url=url)
+        outcome.load_failed = outcome.browser_closed = True
+        return outcome
+
+
+def _fetch_page(session, args, pool, page_num: int, url: str) -> PageOutcome:
     outcome = PageOutcome(page_num=page_num, url=url)
     block_retries = args.proxy_block_retries if (pool and len(pool) > 1) else 0
     html, state, load_failed = None, None, False
@@ -304,6 +337,8 @@ def _fetch_one_page(session, args, pool, page_num: int, url: str) -> PageOutcome
                 load_failed = False
                 break
             except (TimeoutException, WebDriverException) as e:
+                if browser_gone(e):
+                    raise   # no retry can reach a closed browser
                 reason = _proxy_failure(e)
                 if reason:
                     exit_failed, load_failed = reason, True

@@ -2816,7 +2816,8 @@ def check_one_solve_allowance_per_page():
               f"({len(calls)} call(s))",
               calls and all(len(c.args) >= 3 and getattr(c.args[2], "id", None)
                             == "budget" for c in calls))
-        fetch = funcs.get("_fetch_one_page")
+        # _fetch_page is the page body; _fetch_one_page wraps it.
+        fetch = funcs.get("_fetch_page") or funcs.get("_fetch_one_page")
         fetch_src = ast.get_source_segment(src, fetch) if fetch else ""
         before_loop = fetch_src.split("for block_attempt")[0]
         check(f"{name}: the budget is created once per page, outside the "
@@ -3740,6 +3741,219 @@ def check_audit_2026_11_09():
        "/Users/x/Library/Caches/ms-playwright")
 
 
+def check_a_closed_browser_keeps_the_pages_before_it():
+    """A browser that goes away mid-run is a transport failure.
+
+    Measured 2026-11-27 by killing a local Chromium 1.5 s after a navigation:
+    Playwright's TargetClosedError and Selenium's InvalidSessionIdException
+    escaped the page loop and the run ended as a crash (exit 1); pyppeteer's
+    swallowed "Session closed" let the dead page pass for an empty one. Here
+    page 1 is served and the browser dies during page 2: the run must keep
+    page 1's rows and end as exit 6, naming the page and the reason."""
+    print("\n[a browser that closes mid-run]")
+    gone = getattr(output_writer, "browser_gone", lambda exc: None)
+    for text in ("Page.wait_for_timeout: Target page, context or browser has been closed",
+                 "Protocol Error (Runtime.callFunctionOn): Session closed. Most likely "
+                 "the page has been closed.",
+                 "Protocol error Runtime.callFunctionOn: Target closed.",
+                 "Message: invalid session id: session deleted as the browser has "
+                 "closed the connection"):
+        check(f"browser_gone recognises {text[:40]!r}", gone(RuntimeError(text)))
+    for text in ("Page.content: Unable to retrieve content because the page is "
+                 "navigating and changing the content.",
+                 "Execution context was destroyed, most likely because of a navigation.",
+                 "Page.goto: net::ERR_CONNECTION_CLOSED at https://example.invalid/"):
+        check(f"browser_gone leaves {text[:40]!r} alone", not gone(RuntimeError(text)))
+    closed = __import__("types").SimpleNamespace(lost=False, parse_failed=False,
+                                                  load_failed=True, browser_closed=True)
+    reason = getattr(output_writer, "failure_stop_reason", lambda o: None)
+    eq("a closed browser has its own stop reason", reason(closed), "browser_closed")
+
+    import asyncio
+    import threading
+    from types import SimpleNamespace
+    PAGE = PAGE_FIXTURE_HTML
+
+    def closed_error(engine):
+        if engine == "playwright_scraper":
+            from playwright._impl._errors import TargetClosedError
+            return TargetClosedError()
+        if engine == "selenium_scraper":
+            from selenium.common.exceptions import InvalidSessionIdException
+            return InvalidSessionIdException(
+                "invalid session id: session deleted as the browser has closed "
+                "the connection")
+        from pyppeteer.errors import NetworkError
+        return NetworkError("Protocol Error (Runtime.callFunctionOn): Session "
+                            "closed. Most likely the page has been closed.")
+
+    class Browser:
+        """Serves the fixture until navigation `die_on`, then every call
+        into the page raises the driver's own closed-browser error."""
+
+        def __init__(self, exc, die_on=2):
+            self.exc, self.die_on, self.navs, self.url = exc, die_on, 0, "about:blank"
+
+        def alive(self):
+            if self.navs >= self.die_on:
+                raise self.exc
+
+        def nav(self, url):
+            self.navs += 1
+            self.url = url
+            return SimpleNamespace(status=200)
+
+        def html(self):
+            self.alive()
+            return PAGE
+
+        def cards(self):
+            self.alive()
+            return [object()] * 25
+
+    class PWPage:
+        def __init__(self, b):
+            self.b = b
+
+        url = property(lambda self: self.b.url)
+        goto = lambda self, url, **kw: self.b.nav(url)
+        content = lambda self: self.b.html()
+        locator = lambda self, sel: SimpleNamespace(count=lambda: len(self.b.cards()))
+        wait_for_timeout = lambda self, ms: self.b.alive()
+        evaluate = lambda self, *a, **kw: self.b.alive()
+        screenshot = lambda self, **kw: None
+        close = lambda self: None
+
+    class SEDriver:
+        def __init__(self, b):
+            self.b = b
+
+        current_url = property(lambda self: self.b.url)
+        page_source = property(lambda self: self.b.html())
+        get = lambda self, url: self.b.nav(url)
+        find_elements = lambda self, *a: self.b.cards()
+        execute_script = lambda self, *a: self.b.alive()
+        save_screenshot = lambda self, *a: None
+        quit = lambda self: None
+
+    class PPPage:
+        def __init__(self, b):
+            self.b = b
+            self._client = SimpleNamespace(_connection=object())
+
+        url = property(lambda self: self.b.url)
+
+        async def goto(self, url, *a):
+            return self.b.nav(url)
+
+        async def content(self):
+            return self.b.html()
+
+        async def querySelectorAll(self, sel):
+            return self.b.cards()
+
+        async def evaluate(self, *a, **kw):
+            self.b.alive()
+
+        async def screenshot(self, *a):
+            return None
+
+    class Session:
+        def __init__(self, engine, b):
+            self.pool, self.b = None, b
+            self.page = PWPage(b) if engine == "playwright_scraper" else PPPage(b)
+            self.driver = SEDriver(b)
+
+        def open(self):
+            return self
+
+        def relaunch(self):
+            pass
+
+        def close(self):
+            pass
+
+    class AsyncSession(Session):
+        async def open(self):
+            return self
+
+        async def relaunch(self):
+            pass
+
+        async def close(self):
+            pass
+
+    class StubPlaywright:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    for name in ("playwright_scraper", "selenium_scraper", "puppeteer_scraper"):
+        engine = ENGINES.get(name)
+        if engine is None:
+            skip(f"{name}: a closed browser keeps the pages before it", "engine absent")
+            continue
+        for die_on, want in ((2, EXIT_PARTIAL), (1, output_writer.EXIT_CONTENT_NOT_OBTAINED)):
+            label = f"{name}, browser closed on page {die_on}"
+            b = Browser(closed_error(name), die_on)
+            cls = AsyncSession if name == "puppeteer_scraper" else Session
+            saved = {k: getattr(engine, k) for k in ("_BrowserSession", "sync_playwright")
+                     if hasattr(engine, k)}
+            argv = sys.argv
+            with tempfile.TemporaryDirectory() as tmp:
+                out = os.path.join(tmp, "o")
+                sys.argv = [name, "--url", "https://flippa.com/search?filter%5Bproperty_type%5D=saas", "--pages", "3",
+                            "--delay", "0", "--retries", "1", "--out", out,
+                            "--format", "json"]
+                try:
+                    engine._BrowserSession = lambda *a, **kw: cls(name, b)
+                    engine.sync_playwright = lambda: StubPlaywright()
+                    args = engine.parse_args()
+                    try:
+                        with redirect_stdout(io.StringIO()):
+                            rc = engine.scrape(args)
+                    except Exception as e:  # noqa: BLE001 — the defect under test
+                        rc = f"crashed: {type(e).__name__}"
+                finally:
+                    sys.argv = argv
+                    for k, v in saved.items():
+                        setattr(engine, k, v)
+                eq(f"{label}: exit code", rc, want)
+                if want == EXIT_PARTIAL:
+                    rows = json.load(open(out + ".json")) if os.path.exists(out + ".json") else []
+                    check(f"{label}: page 1's rows are written", len(rows) > 0)
+                    meta = (json.load(open(out + ".meta.json"))
+                            if os.path.exists(out + ".meta.json") else {})
+                    eq(f"{label}: the reason is named", meta.get("stop_reason"),
+                       "browser_closed")
+                    eq(f"{label}: the page it closed on is failed",
+                       meta.get("pages_failed"), [2])
+                else:
+                    check(f"{label}: nothing is written", not os.path.exists(out + ".json"))
+
+    engine = ENGINES.get("playwright_scraper")
+    if engine is not None:
+        # A worker whose browser closed stops taking pages: the rest of the
+        # queue is unattempted rather than failed one by one against it.
+        def fetch(session, args, pool, page_num, url):
+            outcome = engine.PageOutcome(page_num=page_num, url=url)
+            outcome.load_failed = outcome.browser_closed = True
+            return outcome
+        saved = (engine.sync_playwright, engine._BrowserSession, engine._fetch_one_page)
+        try:
+            engine.sync_playwright = lambda: StubPlaywright()
+            engine._BrowserSession = lambda *a, **kw: Session("playwright_scraper", None)
+            engine._fetch_one_page = fetch
+            got = engine._fetch_pages_concurrently(
+                SimpleNamespace(delay=0), None, [(n, f"u{n}") for n in range(3, 9)], 1)
+        finally:
+            engine.sync_playwright, engine._BrowserSession, engine._fetch_one_page = saved
+        eq("a worker whose browser closed stops: one failed page, the rest unattempted",
+           ([o.page_num for o in got[0]], got[1]), ([3], [4, 5, 6, 7, 8]))
+
+
 def main() -> int:
     logging.basicConfig(level=logging.ERROR)
     print("flippa-scraper offline suite")
@@ -3783,7 +3997,8 @@ def main() -> int:
                   check_recaptcha_version_from_markup,
                   check_fingerprint_refusal_is_an_api_error,
                   check_family_sync_2026_09_29, check_supply_chain,
-                  check_audit_2026_11_09):
+                  check_audit_2026_11_09,
+                  check_a_closed_browser_keeps_the_pages_before_it):
         group()
 
     print("\n" + "=" * 62)
