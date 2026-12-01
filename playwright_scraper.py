@@ -64,8 +64,8 @@ import page_flow
 from captcha_solver import (INJECT_TOKEN_FN, detect_in_html, detect_in_page,
                             reconcile_detections, solve)
 from fingerprint_client import FingerprintError
-from output_writer import (EXIT_API_ERROR, failure_stop_reason, finish_run,
-                           merge_pages)
+from output_writer import (EXIT_API_ERROR, browser_gone, failure_stop_reason,
+                           finish_run, merge_pages)
 from product_parser import (SELECTORS, category_from_url, locale_from_url,
                             page_url, parse_products)
 from proxy_pool import (route_name, CDP_CONNECT_ATTEMPTS, CDP_CONNECT_PAUSE_S, CDP_CONNECT_TIMEOUT_S,
@@ -129,6 +129,10 @@ class PageOutcome:
     # died holding it. Recorded as an outcome so the page exists in SOME list
     # rather than in none.
     lost: bool = False
+    # The browser went away while this page was in hand (the remote session
+    # closed, or the local Chromium died): a transport failure, never a block
+    # or an empty page. Set together with load_failed.
+    browser_closed: bool = False
 
     @property
     def ok(self) -> bool:
@@ -433,6 +437,30 @@ def handle_captcha_if_present(page, args, budget: page_flow.SolveBudget,
 
 
 def _fetch_one_page(session, args, pool, page_num: int, url: str) -> PageOutcome:
+    """Fetch, classify and parse one page — see _fetch_page.
+
+    A browser that goes away mid-page (the remote session closed, or the
+    local Chromium died) is a transport failure like a navigation timeout:
+    the page comes back as a failed outcome, and the pages before it keep
+    their rows. Before this, the driver's exception escaped the page loop as
+    a crash (exit 1) with nothing written, or, swallowed by a read, let the
+    dead browser pass for an empty or refused page.
+    """
+    try:
+        return _fetch_page(session, args, pool, page_num, url)
+    except Exception as e:  # noqa: BLE001 — re-raised unless the browser is gone
+        if not browser_gone(e):
+            raise
+        logger.error("The browser closed while page %d was in hand (%s: %s) — "
+                     "recording it as a failed page; pages already read keep "
+                     "their rows.", page_num, type(e).__name__,
+                     redact_secret_patterns((str(e).splitlines() or [""])[0][:200]))
+        outcome = PageOutcome(page_num=page_num, url=url)
+        outcome.load_failed = outcome.browser_closed = True
+        return outcome
+
+
+def _fetch_page(session, args, pool, page_num: int, url: str) -> PageOutcome:
     """Fetch, classify and parse one page.
 
     Never raises for an EXPECTED failure — a timeout, a challenge, a dead exit
@@ -466,6 +494,8 @@ def _fetch_one_page(session, args, pool, page_num: int, url: str) -> PageOutcome
                 load_failed = False
                 break
             except (PWTimeout, PWError) as e:
+                if browser_gone(e):
+                    raise   # no retry can reach a closed browser
                 reason = _proxy_failure(e)
                 if reason:
                     exit_failed, load_failed = reason, True
@@ -654,6 +684,10 @@ def _fetch_pages_concurrently(args, pool, specs, concurrency: int):
                             break
                         with results_lock:
                             results.append(outcome)
+                        if outcome.browser_closed:
+                            # This worker's browser is gone: what is still
+                            # queued is reported unattempted, not failed.
+                            break
                         if outcome.ok and not outcome.products:
                             logger.info("[%s] page %d returned no listings — "
                                         "treating that as the end of the listing "

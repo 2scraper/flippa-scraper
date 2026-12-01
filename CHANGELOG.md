@@ -9,6 +9,13 @@ a bill.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A browser that closes mid-run no longer crashes the run or throws away its rows.**
+  > Behaviour change: such a run now exits **6** (partial: the listings gathered before it are written, the page it closed on is in `pages_failed`) or **5** (no listing yet), with `stop_reason: browser_closed`, instead of **1** (crash) — or, with pyppeteer, **3** (blocked).
+
+  Measured 2026-11-30 by killing a local Chromium 1.5 s after the page-1 navigation: Playwright's `TargetClosedError` and Selenium's "invalid session id" escaped the page loop as a crash, and pyppeteer read the dead page as an empty one and reported it as a block. All three engines now record a closed browser as a failed page, with no retry against it; pyppeteer's page reads are bounded (15 s) and check the connection. A page that is only navigating is still waited out as before.
+
 ### Changed
 
 - Docker: the image installs `libatomic1` before Playwright. Recent Playwright releases' Node driver needs it to run `playwright install` at all, and the slim base image does not ship it, so the image build failed.
